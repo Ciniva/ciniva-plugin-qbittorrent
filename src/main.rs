@@ -190,22 +190,61 @@ async fn watch_completions(app: Shared) {
 const VIDEO: &[&str] = &["mkv", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "webm"];
 
 /// Tells Ciniva which byte ranges of every unfinished video file are on disk, so library playback waits for the rest
-/// and the scanner leaves those files alone until they are complete.
+/// and the scanner leaves those files alone until they are complete. When qBittorrent can't be read, nothing is sent:
+/// an empty or partial report would tell Ciniva those downloads are complete, and it would read their holes.
 async fn report_partial(app: Shared) {
     loop {
-        let mut items = vec![];
-        if let Ok(list) = app.qbit.torrents().await {
-            for t in list.iter().filter(|t| !t.complete()) {
-                match partial_files(&app, t).await {
-                    Ok(mut found) => items.append(&mut found),
-                    Err(e) => tracing::debug!(name = %t.name, "cannot read pieces: {e:#}"),
-                }
+        match partial_report(&app).await {
+            Ok(items) => {
+                let _ = app.ciniva_post("/api/downloads/report", json!({ "plugin": "qbittorrent", "items": items })).await;
             }
+            Err(e) => tracing::debug!("download report skipped: {e:#}"),
         }
-        let _ = app.ciniva_post("/api/downloads/report", json!({ "plugin": "qbittorrent", "items": items })).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
+
+async fn partial_report(app: &Shared) -> anyhow::Result<Vec<Value>> {
+    let mut items = vec![];
+    for t in app.qbit.torrents().await?.iter().filter(|t| !t.complete()) {
+        items.append(&mut partial_files(app, t).await.map_err(|e| e.context(format!("cannot read pieces of {}", t.name)))?);
+    }
+    Ok(items)
+}
+
+/// Ciniva is streaming a file that is still downloading: fetch that file first, in order, with the container index
+/// (first and last pieces) early.
+async fn want(State(app): State<Shared>, Json(body): Json<Value>) -> StatusCode {
+    let Some(path) = body["path"].as_str() else { return StatusCode::BAD_REQUEST };
+    match prioritise(&app, path).await {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(e) => {
+            tracing::warn!(path, "cannot prioritise download: {e:#}");
+            StatusCode::BAD_GATEWAY
+        }
+    }
+}
+
+async fn prioritise(app: &Shared, path: &str) -> anyhow::Result<bool> {
+    for t in app.qbit.torrents().await?.iter().filter(|t| !t.complete()) {
+        for f in app.qbit.files(&t.hash).await? {
+            let name = f.name.strip_suffix(".!qB").unwrap_or(&f.name);
+            if app.cfg.to_ciniva(&format!("{}/{}", t.save_path.trim_end_matches('/'), name)).as_deref() != Some(path) {
+                continue;
+            }
+            if f.priority < MAX_PRIORITY {
+                app.qbit.file_priority(&t.hash, f.index, MAX_PRIORITY).await?;
+            }
+            app.qbit.set_sequential(t, true).await?;
+            tracing::info!(name = %t.name, file = %f.name, "playing while downloading: fetching this file first");
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+const MAX_PRIORITY: i64 = 7;
 
 fn is_video(name: &str) -> bool {
     name.rsplit('.').next().is_some_and(|e| VIDEO.contains(&e.to_ascii_lowercase().as_str()))
@@ -313,6 +352,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/ui/actions/{action}", post(action))
         .route("/ui/{*path}", post(call))
         .route("/settings-changed", post(settings_changed))
+        .route("/downloads/want", post(want))
         .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), require_ciniva));
     let router = Router::new().route("/health", get(|| async { "ok" })).merge(ui_routes).with_state(app.clone());
