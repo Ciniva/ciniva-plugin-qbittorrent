@@ -1,6 +1,6 @@
 FROM debian:trixie-slim AS fetch
-ARG QBT_URL=https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.1.4_v2.0.12/x86_64-qbittorrent-nox
-ARG QBT_SHA256=e42bd8f84350adfdd690757ec650ec79b58e4806ec65438cdf9b92a2f61886ca
+ARG QBT_URL=https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.3.1_v2.1.3/x86_64-qbittorrent-nox
+ARG QBT_SHA256=ed7d36084fb8aaa58bb2183562aebd5965eb6f645199e784e7984c148cc9a6ad
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
  && curl -fsSL -o /qbittorrent-nox "$QBT_URL" \
  && echo "$QBT_SHA256  /qbittorrent-nox" | sha256sum -c - \
