@@ -92,7 +92,8 @@ pub struct NewTorrent {
 
 impl Qbit {
     pub fn new(base: &str) -> Self {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().expect("http client");
+        // Without the session cookie every request opens a new session, and qBittorrent (15 max) evicts the user's login.
+        let http = reqwest::Client::builder().cookie_store(true).timeout(Duration::from_secs(30)).build().expect("http client");
         Self { base: base.trim_end_matches('/').to_string(), http }
     }
 
@@ -191,5 +192,28 @@ impl Qbit {
             bail!("qBittorrent did not accept the torrent ({status} {body})");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::HeaderMap, routing::get, Router};
+
+    #[tokio::test]
+    async fn reuses_the_session_cookie() {
+        let app = Router::new().route(
+            "/api/v2/app/version",
+            get(|headers: HeaderMap| async move {
+                let cookie = headers.get("cookie").and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
+                ([("set-cookie", "QBT_SID_8080=abc; HttpOnly; SameSite=Lax; path=/")], cookie)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let qbit = Qbit::new(&format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        assert_eq!(qbit.version().await.unwrap(), "none");
+        assert_eq!(qbit.version().await.unwrap(), "QBT_SID_8080=abc");
     }
 }
